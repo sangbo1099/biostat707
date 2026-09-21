@@ -1,6 +1,0 @@
-data/
-output/*
-!output/checkpoint1.html
-.pixi/
-checkpoint1_files/
-.Rhistory
