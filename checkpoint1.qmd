@@ -1,0 +1,349 @@
+---
+title: "BIOSTAT 707 Checkpoint 1: cohort characterization and EDA"
+author: "Sang Bo Yoon (sy344)"
+date: now
+format:
+  html:
+    embed-resources: true
+    toc: true
+engine: knitr
+execute:
+  echo: true
+  warning: false
+  error: false
+---
+
+```{r}
+#| label: setup
+#| message: false
+suppressPackageStartupMessages({
+  library(dplyr); library(tidyr); library(readr); library(ggplot2); library(data.table)
+})
+here::i_am("checkpoint1.qmd")
+data_dir <- here::here("data")
+out_dir  <- here::here("output")
+dir.create(out_dir, showWarnings = FALSE)
+expected_n <- 4000
+```
+
+```{r}
+#| label: check-data
+check_set_a <- function() {
+  # data/set-a/ and data/Outcomes-a.txt must already be in place
+  stopifnot("data/Outcomes-a.txt is missing" =
+              file.exists(file.path(data_dir, "Outcomes-a.txt")))
+  n <- length(list.files(file.path(data_dir, "set-a"), pattern = "\\.txt$"))
+  stopifnot("data/set-a does not have 4000 records" = n == expected_n)
+}
+
+check_set_a()
+```
+
+```{r}
+#| label: load
+load_set_a <- function() {
+  files <- list.files(file.path(data_dir, "set-a"), full.names = TRUE)
+  raw <- rbindlist(lapply(files, function(f) {
+    d <- fread(f)
+    d[, RecordID := as.integer(tools::file_path_sans_ext(basename(f)))]
+    d
+  })) 
+  static_vars <- c("Age", "Gender", "Height", "ICUType", "Weight")
+  static <- raw[Time == "00:00" & Parameter %in% static_vars] |>
+    dcast(RecordID ~ Parameter, value.var = "Value", fun.aggregate = first)
+  static[static == -1] <- NA            # -1 codes missing descriptors
+  ts <- raw[!Parameter %in% c(static_vars, "RecordID")]
+  list(ts = ts, static = static)
+}
+
+d <- load_set_a()
+outcomes <- fread(file.path(data_dir, "Outcomes-a.txt"))
+stopifnot(nrow(outcomes) == expected_n)
+```
+
+```{r}
+#| label: write-long
+static_long <- d[["static"]] |>
+  tidyr::pivot_longer(
+    cols      = -RecordID,
+    names_to  = "Parameter",
+    values_to = "Value"
+  ) |>
+  dplyr::mutate(Value = as.numeric(Value))   # ICUType/Gender are 0/1/etc. codes, still numeric
+
+d_long <- dplyr::bind_rows(static_long, d[["ts"]]) |>
+  dplyr::arrange(RecordID)
+
+d_long_summary <- d_long |>
+  dplyr::group_by(Parameter) |>
+  dplyr::summarise(
+    n         = dplyr::n(),
+    n_missing = sum(is.na(Value)),
+    n_records = dplyr::n_distinct(RecordID),
+    mean      = mean(Value, na.rm = TRUE),
+    min       = min(Value, na.rm = TRUE),
+    max       = max(Value, na.rm = TRUE),
+    .groups   = "drop"
+  )
+
+d_long_summary
+
+data.table::fwrite(d_long, file.path(out_dir, "set-a_long.csv"))
+```
+
+There are lot of implausible values, especially amongst the lab values. If we look at the max values, some of them are above 10000. On the flip side, many of the min values are 0.00, which indicates that these values were not measured. Lastly, temperature has a minimum that goes into the negatives.
+
+I would find all implausible or physiologically impossible values and treat them as missing. Many of the zero measurements do not make sense and are likely to have been input as a non-measurement (e.g. heart rate, MAP) and extremely high values in ALT, AST, glucose would have to be investigated further to determine whether they should remain as is or also turned into NA values. We should not impute any of these values because the missingness is potentially informative.
+
+```{r}
+#| label: missingness-temporal
+#| fig-width: 10
+#| fig-height: 7
+static_vars <- c("Age", "Gender", "Height", "ICUType", "Weight")
+
+d_long_ts <- d_long |>
+  dplyr::filter(!is.na(Time)) |>
+  dplyr::mutate(
+    time_min = {
+      hm <- strsplit(Time, ":", fixed = TRUE)
+      sapply(hm, function(x) as.numeric(x[1]) * 60 + as.numeric(x[2]))
+    }
+  )
+
+bin_hours <- 4
+n_bins <- 48 / bin_hours
+
+coverage <- d_long_ts |>
+  dplyr::filter(!is.na(Value)) |>
+  dplyr::mutate(time_bin = pmin(pmax(floor(time_min / (bin_hours * 60)), 0), n_bins - 1)) |>
+  dplyr::group_by(Parameter, time_bin) |>
+  dplyr::summarise(n_records = dplyr::n_distinct(RecordID), .groups = "drop") |>
+  dplyr::mutate(frac = n_records / expected_n)
+
+ggplot2::ggplot(coverage, ggplot2::aes(x = time_bin, y = Parameter, fill = frac)) +
+  ggplot2::geom_tile(color = "white", linewidth = 0.2) +
+  ggplot2::scale_fill_viridis_c(name = "Fraction of\nrecords measured", limits = c(0, 1)) +
+  ggplot2::scale_x_continuous(
+    breaks = 0:(n_bins - 1),
+    labels = paste0(seq(0, 48 - bin_hours, bin_hours), "-", seq(bin_hours, 48, bin_hours))
+  ) +
+  ggplot2::labs(
+    title = "Measurement coverage over the first 48 hours, by variable",
+    x = "Hours since ICU admission", y = NULL
+  ) +
+  ggplot2::theme_minimal(base_size = 9) +
+  ggplot2::theme(axis.text.x = ggplot2::element_text(angle = 45, hjust = 1))
+```
+
+Missingness tends to become greater as time progresses, but the changes are not drastic.
+
+```{r}
+#| label: build-wide
+
+ts_in <- d[["ts"]] |>
+  dplyr::mutate(
+    time_min = {
+      hm <- strsplit(Time, ":", fixed = TRUE)
+      sapply(hm, function(x) as.numeric(x[1]) * 60 + as.numeric(x[2]))
+    }
+  )
+
+wide_summary <- ts_in |>
+  dplyr::filter(!is.na(Value)) |>
+  dplyr::group_by(RecordID, Parameter) |>
+  dplyr::summarise(
+    count = dplyr::n(),
+    first = Value[which.min(time_min)],
+    last  = Value[which.max(time_min)],
+    min   = min(Value),
+    max   = max(Value),
+    mean  = mean(Value),
+    .groups = "drop"
+  ) |>
+  tidyr::pivot_wider(
+    id_cols     = RecordID,
+    names_from  = Parameter,
+    values_from = c(count, first, last, min, max, mean),
+    names_glue  = "{Parameter}_{.value}"
+  )
+
+wide <- d[["static"]] |>
+  dplyr::full_join(wide_summary, by = "RecordID") |>
+  dplyr::left_join(outcomes, by = "RecordID")
+
+readr::write_csv(wide, file.path(out_dir, "set-a_wide.csv"))
+```
+
+## What exists at prediction time
+
+The data consists of `r nrow(wide)` ICU stays from PhysioNet Challenge 2012 set-a, each with a corresponding `RecordID`. Each ICU visit had six general descriptors collected at time of admission, as well as 37 different lab variables recorded at irregular time-stamps during the first 48 hours of stay.
+
+At prediction time, the model can use static patient characteristics and clinical measurements that have already been observed. The longitudinal nature of the data means that measurements occurring after the prediction time cannot be used as predictors as doing so would introduce the problem of leakage.
+
+The outcome is in-hospital death, which is a binary variable that isn't known until after the 48-hour window, as well as other outcome-related descriptors, which are not predictors because of leakage issues as well.
+
+## Table 1
+
+```{r}
+#| label: table1
+
+get_test_stat <- function(data, variable, by, ...) {
+  x <- data[[variable]]
+  g <- data[[by]]
+  keep <- !is.na(x) & !is.na(g)
+  x <- x[keep]
+  g <- droplevels(as.factor(g[keep]))
+
+  stat <- if (is.numeric(x)) {
+    t.test(x ~ g)$statistic
+  } else {
+    suppressWarnings(chisq.test(table(x, g))$statistic)
+  }
+  dplyr::tibble(stat = sprintf("%.3f", unname(stat)))
+}
+
+table1_data <- wide %>%
+  dplyr::mutate(
+    Gender      = factor(Gender, levels = c(0, 1), labels = c("female", "male")),
+    death_group = factor(`In-hospital_death`, levels = c(0, 1),
+                          labels = c("Survivors", "Non-survivors"))
+  ) %>%
+  dplyr::select(
+    death_group,
+    `gender, n (%)`            = Gender,
+    `age (year)`               = Age,
+    `heart rate (bpm)`         = HR_mean,
+    `sbp, non-invasive (mmHg)` = NISysABP_mean,
+    `dbp, non-invasive (mmHg)` = NIDiasABP_mean,
+    `temperature (°C)`         = Temp_mean,
+    `spo2 (%)`                 = SaO2_mean,
+    `hematocrit (%)`           = HCT_mean,
+    `platelets (cells/nL)`     = Platelets_mean,
+    `wbc (cells/nL)`           = WBC_mean,
+    `bicarbonate (mmol/L)`     = HCO3_mean,
+    `bun (mg/dL)`              = BUN_mean,
+    `creatinine (mg/dL)`       = Creatinine_mean,
+    `glucose (mg/dL)`          = Glucose_mean,
+    `sodium (mEq/L)`           = Na_mean,
+    `potassium (mEq/L)`        = K_mean,
+    `gcs`                      = GCS_mean
+  )
+
+skewed_vars <- c("wbc (cells/nL)", "bun (mg/dL)", "creatinine (mg/dL)",
+                  "platelets (cells/nL)")
+
+tbl1 <- gtsummary::tbl_summary(
+  table1_data, by = death_group,
+  statistic = list(
+    gtsummary::all_continuous()    ~ "{mean} ± {sd}",
+    gtsummary::all_categorical()   ~ "{n} ({p}%)",
+    gtsummary::all_of(skewed_vars) ~ "{median} ({p25}, {p75})"
+  ),
+  digits = gtsummary::all_continuous() ~ 1,
+  missing = "ifany", missing_text = "Missing"
+) %>%
+  gtsummary::add_overall(last = FALSE) %>%
+  gtsummary::add_p(test = list(
+    gtsummary::all_continuous()    ~ "t.test",
+    gtsummary::all_categorical()   ~ "chisq.test",
+    gtsummary::all_of(skewed_vars) ~ "wilcox.test"
+  )) %>%
+  gtsummary::add_stat(fns = gtsummary::everything() ~ get_test_stat) %>%
+  gtsummary::modify_header(
+    stat    ~ "**t/Chi-square value**",
+    p.value ~ "**P_value**"
+  ) %>%
+  gtsummary::bold_p()
+
+tbl1
+
+gtsummary::as_gt(tbl1) |> gt::gtsave(file.path(out_dir, "table1.html"))
+```
+
+## Outcome summary
+
+```{r}
+n_died  <- sum(wide$`In-hospital_death` == 1, na.rm = TRUE)
+n_total <- nrow(wide)
+
+outcome_summary <- data.frame(
+  n_total     = n_total,
+  n_died      = n_died,
+  n_survived  = n_total - n_died,
+  death_rate  = round(n_died / n_total, 4)
+)
+
+outcome_summary
+
+readr::write_csv(outcome_summary, file.path(out_dir, "outcomes.csv"))
+```
+
+## Missingness map
+
+```{r}
+#| label: missingness-map
+#| fig-width: 10
+#| fig-height: 7
+
+vars_ever <- ts_in |>
+  dplyr::distinct(RecordID, Parameter) |>
+  dplyr::mutate(measured = TRUE) |>
+  tidyr::pivot_wider(names_from = Parameter, values_from = measured, values_fill = FALSE)
+
+presence_matrix <- vars_ever |>
+  dplyr::select(-RecordID) |>
+  dplyr::mutate(dplyr::across(dplyr::everything(), ~ ifelse(.x, NA, 1)))
+
+missingness_plot <- naniar::vis_miss(presence_matrix, warn_large_data = FALSE) +
+  ggplot2::labs(
+    title = "Missingness of each time-series variable across all 4000 records",
+    subtitle = "Grey = variable was measured at least once; each row is one ICU stay"
+  )
+missingness_plot
+ggplot2::ggsave(
+  file.path(out_dir, "missingness_map.png"),
+  plot = missingness_plot, width = 10, height = 7, dpi = 150
+)
+```
+
+## Is the missingness informative?
+
+Yes, the missingness is informative. Some of the death rates roughly doubled when comparing whether certain lab variables were measured or not. For example, the death rate of those who had troponin measured was double than that of those who did not measure. This trend was also seen in the liver panel lab variables (e.g. ALT, AST, bilirubin, albumin) and arterial / blood gas variables (e.g. MAP, PaO2, PaCO2).
+
+This makes intuitive sense as physicians will order certain tests if they suspect certain issues or a differential diagnosis.
+
+```{r}
+#| label: missingness-informative
+
+death_by_measured <- lapply(names(vars_ever)[-1], function(v) {
+  vars_ever |>
+    dplyr::select(RecordID, ever_measured = dplyr::all_of(v)) |>
+    dplyr::left_join(
+      outcomes |> dplyr::select(RecordID, `In-hospital_death`),
+      by = "RecordID"
+    ) |>
+    dplyr::group_by(ever_measured) |>
+    dplyr::summarise(
+      n = dplyr::n(),
+      death_rate = round(mean(`In-hospital_death`), 3),
+      .groups = "drop"
+    ) |>
+    dplyr::mutate(variable = v, .before = 1)
+}) |>
+  dplyr::bind_rows()
+
+death_by_measured_wide <- death_by_measured |>
+  tidyr::pivot_wider(
+    id_cols     = variable,
+    names_from  = ever_measured,
+    values_from = c(n, death_rate),
+    names_glue  = "{ifelse(ever_measured, 'measured', 'not_measured')}_{.value}"
+  )
+death_by_measured_wide
+
+readr::write_csv(death_by_measured_wide, file.path(out_dir, "missingness_vs_death.csv"))
+```
+
+## AI-use statement
+
+Claude AI was used to assist in modifying and fine-tuning the code, especially in creating helper functions and the temporal missingness map. All modifications from Claude were double-checked to see whether the resulting output was satisfactory by computing certain calculations by myself and checking to see whether the tables and data frames were made correctly. Using AI did cut down the required time to complete the checkpoint by a significant amount, and aided in reinforcing the programming techniques we learned in class (pivot_wider and mapping missingness), especially with the sheer amount of data and variables.
