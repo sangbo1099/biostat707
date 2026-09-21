@@ -9,9 +9,7 @@ A semester-long analysis using the PhysioNet Challenge 2012 dataset.
 1.  **Clone the repo.**
 
     ``` bash
-    git clone
-
-    <https://github.com/sangbo1099/biostat707>
+    git clone <https://github.com/sangbo1099/biostat707>
 
     cd biostat707
     ```
