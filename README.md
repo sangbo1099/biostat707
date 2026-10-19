@@ -28,3 +28,28 @@ A semester-long analysis using the PhysioNet Challenge 2012 dataset.
 
     pixi run --locked checkpoint1
     ```
+
+## Checkpoint 2
+
+### Installation
+
+1. **Clone the repo again** (instructions above)
+
+2. Run (from the repository root, with data/set-a/ and data/Outcomes-a.txt in place):
+
+    ``` bash
+
+    pixi run --locked checkpoint2
+    ```
+
+The output should be:
+
+    ```
+    output/checkpoint2.html (the report)
+    
+    output/cp2_final_model.rds
+    
+    output/cp2_oof_predictions.csv
+    ```
+
+Run time is about 5 minutes on my laptop.
