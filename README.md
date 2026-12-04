@@ -53,3 +53,26 @@ The output should be:
     ```
 
 Run time is about 5 minutes on my laptop.
+
+## Checkpoint 3
+
+### Installation
+
+1. **Clone the repo again** (instructions above)
+
+2. Run (from the repository root, with data/set-a/ and data/Outcomes-a.txt in place):
+
+    ``` bash
+
+    pixi run --locked checkpoint3
+    ```
+
+The output should be:
+
+    ```
+    output/checkpoint3.html (the report)
+    
+    output/cp3_predictions.csv
+    ```
+
+Run time is about 5 minutes on my laptop.

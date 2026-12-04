@@ -1,0 +1,1162 @@
+---
+title: "BIOSTAT 707 Checkpoint 3: external evaluation of the final model on set-b and set-c"
+author: "Sang Bo Yoon"
+date: now
+format:
+  html:
+    embed-resources: true
+    toc: true
+engine: knitr
+execute:
+  echo: true
+  warning: false
+  error: false
+editor: 
+  markdown: 
+    wrap: 72
+---
+
+```{r}
+#| label: setup
+#| message: false
+suppressPackageStartupMessages({
+  library(dplyr); library(tidyr); library(ggplot2); library(data.table)
+  library(recipes)
+})
+
+for (pkg in c("glmnet", "mgcv", "ranger")) loadNamespace(pkg)
+here::i_am("checkpoint3.qmd")
+data_dir <- here::here("data")
+out_dir <- here::here("output")
+dir.create(out_dir, showWarnings = FALSE)
+
+expected_n <- 4000
+seed <- 707
+B_boot <- 2000     # bootstrap resamples for confidence intervals
+set.seed(seed)
+t_start <- Sys.time()
+```
+
+```{r}
+#| label: helper-functions
+#| code-summary: "Helper functions: reading, cleaning, modeling table, models, evaluation"
+
+# ---- Variable definitions ---------------------------------------------------
+
+static_vars <- c("Age", "Gender", "Height", "ICUType", "Weight")
+
+# The 36 time-varying variables (Weight is treated as a static descriptor, from
+# its 00:00 value).
+ts_params <- c(
+  "Albumin", "ALP", "ALT", "AST", "Bilirubin", "BUN", "Cholesterol",
+  "Creatinine", "DiasABP", "FiO2", "GCS", "Glucose", "HCO3", "HCT", "HR", "K",
+  "Lactate", "Mg", "MAP", "MechVent", "Na", "NIDiasABP", "NIMAP", "NISysABP",
+  "PaCO2", "PaO2", "pH", "Platelets", "RespRate", "SaO2", "SysABP", "Temp",
+  "TroponinI", "TroponinT", "Urine", "WBC"
+)
+
+# Per stay, per variable, using only measurements from hours 0 to 48.
+ts_stats <- c("n", "last", "min", "max", "mean", "slope")
+
+# Physiologically plausible ranges. Anything outside is recoded to NA (not
+# dropped, not clipped). Zeros for HR, MAP, blood pressures, RespRate, etc. are
+# treated as non-measurements. Urine and troponin can legitimately be 0.
+.ranges <- list(
+  Age = c(0, 120), Gender = c(0, 1), Height = c(100, 250), ICUType = c(1, 4),
+  Weight = c(20, 300),
+  Albumin = c(0.5, 7), ALP = c(5, 4000), ALT = c(1, 20000), AST = c(1, 20000),
+  Bilirubin = c(0, 60), BUN = c(1, 250), Cholesterol = c(20, 700),
+  Creatinine = c(0.1, 25), DiasABP = c(10, 250), FiO2 = c(0.2, 1),
+  GCS = c(3, 15), Glucose = c(10, 2000), HCO3 = c(2, 60), HCT = c(5, 70),
+  HR = c(1, 300), K = c(1.5, 10), Lactate = c(0.1, 30), Mg = c(0.3, 10),
+  MAP = c(20, 250), MechVent = c(0, 1), Na = c(90, 180),
+  NIDiasABP = c(5, 250), NIMAP = c(10, 250), NISysABP = c(20, 300),
+  PaCO2 = c(5, 200), PaO2 = c(10, 800), pH = c(6.5, 8), Platelets = c(1, 2000),
+  RespRate = c(1, 100), SaO2 = c(30, 100), SysABP = c(20, 300),
+  Temp = c(25, 44), TroponinI = c(0, 1000), TroponinT = c(0, 1000),
+  Urine = c(0, 15000), WBC = c(0.1, 300)
+)
+plausible_ranges <- data.table(
+  Parameter = names(.ranges),
+  lo = vapply(.ranges, `[`, numeric(1), 1),
+  hi = vapply(.ranges, `[`, numeric(1), 2)
+)
+
+# ---- Reading ----------------------------------------------------------------
+
+# Stack all per-stay files in `set_dir` into one long table.
+read_set <- function(set_dir) {
+  files <- list.files(set_dir, pattern = "\\.txt$", full.names = TRUE)
+  rbindlist(lapply(files, function(f) {
+    d <- fread(f)
+    d[, RecordID := as.integer(tools::file_path_sans_ext(basename(f)))]
+    d
+  }))
+}
+
+# Outcomes file -> RecordID, death (0/1), and the two benchmark scores.
+# Length_of_stay and Survival are deliberately NOT returned: they are never
+# predictors, and nothing in Checkpoint 2 needs them.
+read_outcomes <- function(path) {
+  o <- fread(path)
+  out <- data.table(
+    RecordID = as.integer(o$RecordID),
+    death    = as.integer(o[["In-hospital_death"]]),
+    SAPS_I   = as.numeric(o[["SAPS-I"]]),
+    SOFA     = as.numeric(o[["SOFA"]])
+  )
+  out[SAPS_I == -1, SAPS_I := NA_real_]
+  out[SOFA == -1, SOFA := NA_real_]
+  out
+}
+
+# ---- Cleaning ---------------------------------------------------------------
+
+# -1 codes missing everywhere; values outside plausible_ranges become NA.
+# Returns the cleaned long table plus a per-variable report of what was recoded.
+clean_long <- function(raw) {
+  long <- copy(raw)[Parameter != "RecordID"]
+  long[, `:=`(Value = as.numeric(Value), Time = as.character(Time))]
+  long[, time_min := {
+    hm <- tstrsplit(Time, ":", fixed = TRUE)
+    as.numeric(hm[[1]]) * 60 + as.numeric(hm[[2]])
+  }]
+
+  sentinel <- long[Value == -1, .(n_minus1 = .N), by = Parameter]
+  long[Value == -1, Value := NA_real_]
+
+  long <- merge(long, plausible_ranges, by = "Parameter", all.x = TRUE,
+                sort = FALSE)
+  bad <- long[!is.na(Value) & !is.na(lo) & (Value < lo | Value > hi)]
+  implaus <- bad[, .(n_implausible = .N), by = Parameter]
+  long[!is.na(Value) & !is.na(lo) & (Value < lo | Value > hi),
+       Value := NA_real_]
+  long[, c("lo", "hi") := NULL]
+
+  report <- merge(sentinel, implaus, by = "Parameter", all = TRUE)
+  for (j in c("n_minus1", "n_implausible")) {
+    set(report, which(is.na(report[[j]])), j, 0L)
+  }
+  setorder(report, -n_implausible, -n_minus1)
+  list(long = long, report = report)
+}
+
+# ---- Modeling table: one row per ICU stay -----------------------------------
+
+build_modeling_table <- function(long, outcomes) {
+  ids <- data.table(RecordID = sort(unique(outcomes$RecordID)))
+
+  # Static descriptors: the 00:00 value.
+  st <- long[Parameter %in% static_vars & time_min == 0,
+             .(Value = Value[1]), by = .(RecordID, Parameter)]
+  st <- dcast(st, RecordID ~ Parameter, value.var = "Value")
+  for (v in setdiff(static_vars, names(st))) st[, (v) := NA_real_]
+
+  # Time series: hours 0-48 only, non-missing values only, in time order.
+  ts <- long[Parameter %in% ts_params & !is.na(Value) & time_min < 48 * 60]
+  setorder(ts, RecordID, Parameter, time_min)
+  summ <- ts[, .(
+    n     = .N,
+    last  = Value[.N],
+    min   = min(Value),
+    max   = max(Value),
+    mean  = mean(Value),
+    slope = if (.N >= 3 && uniqueN(time_min) > 1) {
+      stats::cov(time_min, Value) / stats::var(time_min) * 60  # change per hour
+    } else NA_real_
+  ), by = .(RecordID, Parameter)]
+
+  wide <- dcast(summ, RecordID ~ Parameter, value.var = ts_stats)
+  old <- setdiff(names(wide), "RecordID")           # names look like "last_HR"
+  new <- vapply(strsplit(old, "_", fixed = TRUE),
+                function(x) paste0(paste(x[-1], collapse = "_"), "_", x[1]),
+                character(1))
+  setnames(wide, old, new)
+
+  # Same columns, same order, for every set (needed for set-b and set-c).
+  all_cols <- paste0(rep(ts_params, each = length(ts_stats)), "_", ts_stats)
+  for (cn in setdiff(all_cols, names(wide))) wide[, (cn) := NA_real_]
+  setcolorder(wide, c("RecordID", all_cols))
+
+  mt <- merge(ids, st, by = "RecordID", all.x = TRUE)
+  mt <- merge(mt, wide, by = "RecordID", all.x = TRUE)
+  mt <- merge(mt, outcomes[, .(RecordID, death)], by = "RecordID", all.x = TRUE)
+
+  # A stay with no measurement of a variable has count 0 (not NA).
+  n_cols <- paste0(ts_params, "_n")
+  for (cn in n_cols) set(mt, which(is.na(mt[[cn]])), cn, 0)
+
+  mt <- as.data.frame(mt)
+  mt$ICUType <- factor(mt$ICUType, levels = 1:4,
+                       labels = c("CCU", "CSRU", "MedICU", "SurgICU"))
+  mt
+}
+
+# Stratified fold assignment by stay (one row per stay here, so by row).
+make_folds <- function(y, K, seed) {
+  set.seed(seed)
+  f <- integer(length(y))
+  for (cl in unique(y)) {
+    idx <- which(y == cl)
+    f[idx] <- sample(rep_len(seq_len(K), length(idx)))
+  }
+  f
+}
+
+# ---- Preprocessing recipe (always fit on a training fold only) --------------
+
+make_recipe <- function(df) {
+  recipe(death ~ ., data = df) |>
+    update_role(RecordID, new_role = "id") |>
+    step_filter_missing(all_predictors(), threshold = 0.95) |>
+    step_impute_median(all_numeric_predictors()) |>
+    step_impute_mode(all_nominal_predictors()) |>
+    step_dummy(all_nominal_predictors()) |>
+    step_zv(all_predictors()) |>
+    step_normalize(all_numeric_predictors())
+}
+
+bake_x <- function(rec, df) as.data.frame(bake(rec, new_data = df, all_predictors()))
+
+# ---- Models: each fit_* takes a training data frame and returns an object ----
+# ---- with class cp_*, usable by predict_risk() --------------------------------
+
+predict_risk <- function(fit, newdata) UseMethod("predict_risk")
+
+# Model 1: LASSO logistic regression. Penalty chosen by 5-fold CV inside the
+# training data, using binomial deviance (log loss), at lambda.1se.
+fit_lasso <- function(train, seed = 707) {
+  rec <- prep(make_recipe(train), training = train)
+  x <- as.matrix(bake_x(rec, train))
+  set.seed(seed)
+  cv <- glmnet::cv.glmnet(x, train$death, family = "binomial", alpha = 1,
+                          nfolds = 5, type.measure = "deviance",
+                          standardize = FALSE)  # recipe already standardized
+  cf <- as.matrix(coef(cv, s = "lambda.1se"))
+  coefs <- data.frame(term = rownames(cf), coef = cf[, 1])
+  coefs <- coefs[coefs$term != "(Intercept)", ]
+  structure(list(
+    rec = rec, cv = cv, coefs = coefs,
+    info = list(lambda = cv$lambda.1se,
+                selected = coefs$term[coefs$coef != 0])
+  ), class = "cp_lasso")
+}
+predict_risk.cp_lasso <- function(fit, newdata) {
+  x <- as.matrix(bake_x(fit$rec, newdata))
+  as.numeric(predict(fit$cv, newx = x, s = "lambda.1se", type = "response"))
+}
+
+# Model 2: logistic GAM on a clinically chosen set of predictors.
+gam_cont <- c("Age", "GCS_min", "HR_mean", "Temp_mean", "NISysABP_min",
+              "BUN_max", "Creatinine_max", "Glucose_max", "HCO3_min",
+              "Na_mean", "K_max", "WBC_max", "Platelets_min")
+gam_log  <- c("BUN_max", "Creatinine_max", "Glucose_max", "WBC_max")  # right-skewed
+gam_lin  <- c("ICUType", "Gender", "MechVent_max",
+              "TroponinT_measured", "Lactate_measured")
+
+# Impute (training medians), add "ever measured" flags, log-transform skewed.
+.gam_prep <- function(df, med) {
+  df$TroponinT_measured <- as.integer(df$TroponinT_n > 0)
+  df$Lactate_measured   <- as.integer(df$Lactate_n > 0)
+  for (v in names(med)) df[[v]][is.na(df[[v]])] <- med[[v]]
+  for (v in gam_log) df[[paste0("log_", v)]] <- log1p(df[[v]])
+  df
+}
+gam_smooth_names <- function() ifelse(gam_cont %in% gam_log,
+                                      paste0("log_", gam_cont), gam_cont)
+
+fit_gam <- function(train) {
+  num_vars <- c(gam_cont, "Gender", "MechVent_max")
+  med <- vapply(train[num_vars], stats::median, numeric(1), na.rm = TRUE)
+  dat <- .gam_prep(train, med)
+  smooths <- paste0("s(", gam_smooth_names(), ", bs = 'ts', k = 5)")
+  form <- stats::reformulate(c(smooths, gam_lin), response = "death")
+  fit <- mgcv::gam(form, family = binomial, data = dat, method = "REML")
+  structure(list(fit = fit, med = med, data = dat, info = list(formula = form)),
+            class = "cp_gam")
+}
+predict_risk.cp_gam <- function(fit, newdata) {
+  dat <- .gam_prep(newdata, fit$med)
+  as.numeric(stats::predict(fit$fit, newdata = dat, type = "response"))
+}
+
+# Model 3: random forest (probability forest). mtry and min.node.size are chosen
+# on the out-of-bag Brier score within the training data.
+rf_grid <- expand.grid(mtry = c(10, 30, 70), min.node.size = c(5, 20))
+
+fit_rf <- function(train, seed = 707, num_trees = 500) {
+  rec <- prep(make_recipe(train), training = train)
+  x <- bake_x(rec, train)
+  dat <- cbind(x, death = factor(train$death, levels = c(0, 1)))
+  grid <- rf_grid
+  grid$mtry <- pmin(grid$mtry, ncol(x))
+  grid <- unique(grid)
+  grid$oob_brier <- NA_real_
+  for (i in seq_len(nrow(grid))) {
+    m <- ranger::ranger(dependent.variable.name = "death", data = dat,
+                        probability = TRUE, num.trees = 300,
+                        mtry = grid$mtry[i], min.node.size = grid$min.node.size[i],
+                        seed = seed)
+    grid$oob_brier[i] <- m$prediction.error
+  }
+  best <- grid[which.min(grid$oob_brier), ]
+  final <- ranger::ranger(dependent.variable.name = "death", data = dat,
+                          probability = TRUE, num.trees = num_trees,
+                          mtry = best$mtry, min.node.size = best$min.node.size,
+                          seed = seed)
+  structure(list(rec = rec, fit = final,
+                 info = list(mtry = best$mtry, min.node.size = best$min.node.size,
+                             grid = grid)),
+            class = "cp_rf")
+}
+predict_risk.cp_rf <- function(fit, newdata) {
+  x <- bake_x(fit$rec, newdata)
+  as.numeric(stats::predict(fit$fit, data = x)$predictions[, "1"])
+}
+
+# ---- Evaluation helpers ------------------------------------------------------
+
+auc_value <- function(y, p) {
+  ok <- !is.na(y) & !is.na(p)
+  as.numeric(pROC::auc(pROC::roc(y[ok], p[ok], levels = c(0, 1),
+                                 direction = "<", quiet = TRUE)))
+}
+
+fold_auc <- function(y, p, folds) {
+  vapply(sort(unique(folds)), function(k) auc_value(y[folds == k], p[folds == k]),
+         numeric(1))
+}
+
+run_cv <- function(fit_fun, df, folds) {
+  K <- max(folds)
+  oof <- rep(NA_real_, nrow(df))
+  info <- vector("list", K)
+  for (k in seq_len(K)) {
+    tr <- folds != k
+    fit <- fit_fun(df[tr, , drop = FALSE])
+    oof[!tr] <- predict_risk(fit, df[!tr, , drop = FALSE])
+    info[[k]] <- fit$info
+  }
+  list(oof = oof, info = info)
+}
+```
+
+## AI-use statement
+
+> Claude AI was used to assist in modifying and fine-tuning the code,
+> especially in creating helper functions and the table designs. All
+> modifications from Claude were double-checked to see whether the
+> resulting output was satisfactory by computing certain calculations by
+> myself and checking to see whether the tables and data frames were
+> made correctly. Furthermore, I read every function, checked fold
+> sizes, and double confirmed which predictors were used. Using AI did
+> cut down the required time to complete the checkpoint by a significant
+> amount, and aided in reinforcing the programming techniques we learned
+> in class, especially with the sheer amount of data and variables.
+
+## Overview
+
+Checkpoint 2 chose a final model using cross-validation (CV) on set-a
+only. This report asks how well that model does on two data sets it has
+never seen: set-b (4,000 ICU stays, the same hospitals and period as
+set-a in the 2012 PhysioNet/CinC Challenge) and set-c (4,000 stays that
+Challenge participants never saw and that was used only for the final
+ranking). Nothing in this document trains, tunes or re-estimates the
+final model or its preprocessing on set-b or set-c: the fitted model and
+its preprocessing are loaded from `output/cp2_final_model.rds` and only
+applied.
+
+## 3.1 Applying the model to set-b and set-c
+
+```{r}
+#| label: load-model
+model_file <- file.path(out_dir, "cp2_final_model.rds")
+oof_file <- file.path(out_dir, "cp2_oof_predictions.csv")
+stopifnot(
+  "output/cp2_final_model.rds not found: run checkpoint2.qmd first (or commit the file)" =
+    file.exists(model_file),
+  "output/cp2_oof_predictions.csv not found: run checkpoint2.qmd first (or commit the file)" =
+    file.exists(oof_file)
+)
+m <- readRDS(model_file)
+final_name <- m$name
+final_fit <- m$fit
+col_map <- c("LASSO" = "LASSO", "GAM" = "GAM", "Random forest" = "RF")
+cv_col <- col_map[[final_name]]
+oof <- data.table::fread(oof_file)
+```
+
+The final model from Checkpoint 2 is `r final_name`. It is loaded as it
+was saved, together with its fitted preprocessing (the dropped columns,
+the training medians used for imputation, the dummy coding and the
+scaling, all estimated on set-a). Set-b and set-c go through exactly the
+same reading, cleaning and feature code as set-a (the `helper-functions`
+chunk, copied unchanged from `checkpoint2.qmd`), so each stay is
+summarized by the same predictors in the same order. The code stops if
+the predictor names or their order differ from set-a.
+
+```{r}
+#| label: load-sets
+load_eval_set <- function(letter) {
+  sdir  <- file.path(data_dir, paste0("set-", letter))
+  ofile <- file.path(data_dir, paste0("Outcomes-", letter, ".txt"))
+  stopifnot(
+    "set directory not found"    = dir.exists(sdir),
+    "outcomes file not found"    = file.exists(ofile),
+    "set does not have 4000 records" =
+      length(list.files(sdir, pattern = "\\.txt$")) == expected_n
+  )
+  raw  <- read_set(sdir)
+  outc <- read_outcomes(ofile)
+  cl   <- clean_long(raw)
+  mt   <- build_modeling_table(cl$long, outc)
+  stopifnot(
+    "wrong number of stays"         = nrow(mt) == expected_n,
+    "RecordID is duplicated"        = !anyDuplicated(mt$RecordID),
+    "outcome has NA"                = !anyNA(mt$death),
+    "predictors differ from set-a"  =
+      identical(setdiff(names(mt), c("RecordID", "death")), m$predictor_names)
+  )
+  list(mt = mt, outc = outc, raw = raw, report = cl$report)
+}
+
+sets <- list(b = load_eval_set("b"), c = load_eval_set("c"))
+set_lab <- c(b = "set-b", c = "set-c")
+
+ev <- lapply(sets, function(s) {
+  p <- predict_risk(final_fit, s$mt)            # apply only; nothing is refit
+  stopifnot("predictions contain NA" = !anyNA(p), "predictions outside [0, 1]" = all(p >= 0 & p <= 1))
+  bm <- s$outc[match(s$mt$RecordID, s$outc$RecordID)]
+  data.frame(RecordID = s$mt$RecordID, death = s$mt$death, risk = p,
+             SAPS_I = bm$SAPS_I, SOFA = bm$SOFA)
+})
+
+count_tab <- bind_rows(
+  data.frame(Set = "set-a (training, Checkpoint 2)", Stays = nrow(oof), Deaths = sum(oof$death)),
+  data.frame(Set = "set-b", Stays = nrow(ev$b), Deaths = sum(ev$b$death)),
+  data.frame(Set = "set-c", Stays = nrow(ev$c), Deaths = sum(ev$c$death))
+) |> mutate(`Death rate (%)` = round(100 * Deaths / Stays, 1))
+knitr::kable(count_tab, caption = "Table 1. Stays and in-hospital deaths in each data set.")
+```
+
+Table 1 gives the sample sizes: set-b has `r count_tab$Stays[2]` stays
+with `r count_tab$Deaths[2]` deaths (`r count_tab$"Death rate (%)"[2]`%)
+and set-c has `r count_tab$Stays[3]` stays with `r count_tab$Deaths[3]`
+deaths (`r count_tab$"Death rate (%)"[3]`%), compared with
+`r count_tab$"Death rate (%)"[1]`% in set-a. The number of deaths and
+death rate are similar because number of stays is the exact same across
+all 3 sets (4000).
+
+## 3.2 Discrimination
+
+Discrimination is how well the predicted risks rank patients who died
+above patients who survived, measured by the AUROC. Confidence intervals
+are percentile intervals from `r B_boot` bootstrap resamples of the
+stays.
+
+```{r}
+#| label: auc-funs
+# Fast AUROC from ranks (Mann-Whitney), handles ties by average ranks.
+auc_fast <- function(y, p) {
+  n1 <- sum(y == 1); n0 <- sum(y == 0)
+  if (n1 == 0 || n0 == 0) return(NA_real_)
+  r <- rank(p)
+  (sum(r[y == 1]) - n1 * (n1 + 1) / 2) / (n1 * n0)
+}
+boot_stat <- function(stat, n, B = B_boot) {
+  vapply(seq_len(B), function(b) stat(sample.int(n, n, replace = TRUE)), numeric(1))
+}
+ci95 <- function(x) unname(stats::quantile(x, c(0.025, 0.975), na.rm = TRUE))
+fmt_ci <- function(est, lo, hi, d = 3) sprintf(paste0("%.", d, "f (%.", d, "f to %.", d, "f)"), est, lo, hi)
+```
+
+```{r}
+#| label: auc-table
+score_cols <- c(`Final model` = "risk", `SAPS-I` = "SAPS_I", `SOFA` = "SOFA")
+auc_rows <- list(); boot_store <- list()
+for (s in names(ev)) {
+  d <- ev[[s]]
+  for (nm in names(score_cols)) {
+    col <- score_cols[[nm]]
+    ok  <- !is.na(d[[col]])
+    y <- d$death[ok]; p <- d[[col]][ok]
+    est <- auc_fast(y, p)
+    bs  <- boot_stat(function(i) auc_fast(y[i], p[i]), length(y))
+    ci  <- ci95(bs)
+    auc_rows[[length(auc_rows) + 1]] <- data.frame(
+      Set = set_lab[[s]], Score = nm, `Stays used` = length(y), Deaths = sum(y),
+      AUROC = est, Lower = ci[1], Upper = ci[2], check.names = FALSE)
+    boot_store[[paste(s, nm)]] <- bs
+  }
+}
+auc_tab <- bind_rows(auc_rows)
+auc_print <- auc_tab |>
+  mutate(`AUROC (95% CI)` = fmt_ci(AUROC, Lower, Upper)) |>
+  select(Set, Score, `Stays used`, Deaths, `AUROC (95% CI)`)
+knitr::kable(auc_print,
+  caption = "Table 2. AUROC with bootstrap 95% confidence interval. SAPS-I and SOFA are missing for some stays (coded -1 in the outcomes files), so they are scored on the stays that have them.")
+```
+
+```{r}
+#| label: auc-delta
+# Paired bootstrap of the difference in AUROC (same resampled stays for both scores).
+delta_rows <- list()
+for (s in names(ev)) {
+  d <- ev[[s]]
+  for (bn in c("SAPS_I", "SOFA")) {
+    ok <- !is.na(d[[bn]])
+    y <- d$death[ok]; pm <- d$risk[ok]; pb <- d[[bn]][ok]
+    est <- auc_fast(y, pm) - auc_fast(y, pb)
+    bs  <- boot_stat(function(i) auc_fast(y[i], pm[i]) - auc_fast(y[i], pb[i]), length(y))
+    ci  <- ci95(bs)
+    delta_rows[[length(delta_rows) + 1]] <- data.frame(
+      Set = set_lab[[s]], Benchmark = c(SAPS_I = "SAPS-I", SOFA = "SOFA")[[bn]],
+      `Difference in AUROC (95% CI)` = fmt_ci(est, ci[1], ci[2]), check.names = FALSE)
+  }
+}
+knitr::kable(bind_rows(delta_rows),
+  caption = "Table 3. Final model AUROC minus benchmark AUROC, on the stays that have the benchmark score (paired bootstrap).")
+```
+
+```{r}
+#| label: cv-vs-external
+# Checkpoint 2 cross-validated AUROC of the final model, per fold, from the saved out-of-fold predictions.
+cv_fold <- vapply(sort(unique(oof$fold)), function(k) {
+  i <- oof$fold == k
+  auc_fast(oof$death[i], oof[[cv_col]][i])
+}, numeric(1))
+cv_mean <- mean(cv_fold); cv_sd <- sd(cv_fold)
+
+get_auc <- function(s) auc_tab$AUROC[auc_tab$Set == set_lab[[s]] & auc_tab$Score == "Final model"]
+get_ci  <- function(s) unlist(auc_tab[auc_tab$Set == set_lab[[s]] & auc_tab$Score == "Final model", c("Lower", "Upper")])
+auc_b <- get_auc("b"); auc_c <- get_auc("c")
+ci_b  <- get_ci("b");  ci_c  <- get_ci("c")
+
+diff_bc    <- boot_store[["b Final model"]] - boot_store[["c Final model"]]
+diff_bc_ci <- ci95(diff_bc)
+
+cmp_tab <- data.frame(
+  Source = c(paste0("Checkpoint 2 cross-validation on set-a (", length(cv_fold), " folds)"), "set-b", "set-c"),
+  AUROC  = c(cv_mean, auc_b, auc_c),
+  `Spread` = c(sprintf("SD across folds %.3f", cv_sd),
+               sprintf("95%% CI %.3f to %.3f", ci_b[1], ci_b[2]),
+               sprintf("95%% CI %.3f to %.3f", ci_c[1], ci_c[2])),
+  check.names = FALSE)
+knitr::kable(cmp_tab, digits = 3,
+  caption = "Table 4. Cross-validated AUROC on set-a versus AUROC on the two held-out sets.")
+```
+
+The final model's AUROC is `r fmt_ci(auc_b, ci_b[1], ci_b[2])` on set-b
+and `r fmt_ci(auc_c, ci_c[1], ci_c[2])` on set-c (Table 2), against a
+cross-validated `r sprintf("%.3f", cv_mean)` (SD
+`r sprintf("%.3f", cv_sd)` across folds) in Checkpoint 2. The
+cross-validated value minus the set-b value is 0.003 and minus the set-c
+value 0.001. The set-b minus set-c difference is -0.002 with a bootstrap
+95% interval of -0.027 to 0.022, which includes 0.
+
+The final model discriminates much better than both clinical scores on
+both held-out sets. Furthermore, the checkpoint 2 cross-validation
+estimate does not look optimistic. The CV AUROC was 0.840, which is only
+0.003 above set-b and 0.001 above set-c. Both differences are far
+smaller than the fold-to-fold SD and sit well inside the set-b and set-c
+intervals.
+
+```{r}
+#| label: pr-curve
+#| fig-width: 7
+#| fig-height: 5
+pr_curve <- function(y, p) {
+  ok <- !is.na(p); y <- y[ok]; p <- p[ok]
+  o <- order(p, decreasing = TRUE); y <- y[o]; p <- p[o]
+  last <- c(p[-1] != p[-length(p)], TRUE)          # one point per distinct score
+  tp <- cumsum(y)[last]; fp <- cumsum(1 - y)[last]
+  data.frame(recall = tp / sum(y), precision = tp / (tp + fp))
+}
+avg_prec <- function(pr) sum(diff(c(0, pr$recall)) * pr$precision)
+
+db <- ev$b
+pr_df <- bind_rows(lapply(names(score_cols), function(nm) {
+  pr <- pr_curve(db$death, db[[score_cols[[nm]]]])
+  pr$Score <- sprintf("%s (average precision %.2f)", nm, avg_prec(pr))
+  pr
+}))
+prev_b <- mean(db$death)
+
+ggplot(pr_df, aes(recall, precision, colour = Score)) +
+  geom_line(linewidth = 0.7) +
+  geom_hline(yintercept = prev_b, linetype = "dashed", colour = "grey40") +
+  annotate("text", x = 0.98, y = prev_b + 0.03, hjust = 1, size = 3,
+           label = sprintf("Baseline = death rate %.3f", prev_b)) +
+  coord_cartesian(xlim = c(0, 1), ylim = c(0, 1)) +
+  labs(x = "Recall (sensitivity)", y = "Precision (positive predictive value)", colour = NULL,
+       title = "Figure 1. Precision-recall curves on set-b") +
+  theme_minimal(base_size = 11) + theme(legend.position = "bottom", legend.direction = "vertical")
+```
+
+The precision-recall curve is more informative than the ROC curve here
+because deaths are a minority outcome. The ROC curve's false-positive
+rate divides by the large number of survivors, so many false alarms can
+still look like a small rate. Precision divides by the number of
+patients flagged, so it shows directly how many of the people we would
+act on are true deaths, and its baseline moves with the death rate
+instead of staying fixed at 0.5 as the ROC diagonal does.
+
+## 3.3 Calibration
+
+```{r}
+#| label: calibration-stats
+clip <- function(p) pmin(pmax(p, 1e-6), 1 - 1e-6)
+cal_stats <- function(y, p) {
+  lp <- qlogis(clip(p))
+  f0 <- glm(y ~ offset(lp), family = binomial)
+  f1 <- glm(y ~ lp, family = binomial)
+  s0 <- summary(f0)$coefficients; s1 <- summary(f1)$coefficients
+  brier <- mean((p - y)^2); prev <- mean(y)
+  data.frame(
+    Intercept = s0[1, 1], Int_lo = s0[1, 1] - 1.96 * s0[1, 2], Int_hi = s0[1, 1] + 1.96 * s0[1, 2],
+    Slope = s1["lp", 1], Slope_lo = s1["lp", 1] - 1.96 * s1["lp", 2], Slope_hi = s1["lp", 1] + 1.96 * s1["lp", 2],
+    Brier = brier, `Scaled Brier` = 1 - brier / (prev * (1 - prev)), check.names = FALSE)
+}
+cal_tab <- bind_rows(lapply(names(ev), function(s) {
+  cbind(Set = set_lab[[s]], cal_stats(ev[[s]]$death, ev[[s]]$risk))
+}))
+cal_print <- cal_tab |>
+  transmute(Set,
+            `Calibration intercept (95% CI)` = fmt_ci(Intercept, Int_lo, Int_hi, 2),
+            `Calibration slope (95% CI)`     = fmt_ci(Slope, Slope_lo, Slope_hi, 2),
+            `Brier score` = sprintf("%.4f", Brier),
+            `Scaled Brier score` = sprintf("%.3f", `Scaled Brier`))
+knitr::kable(cal_print, caption = "Table 5. Calibration intercept, slope, Brier score and scaled Brier score.")
+```
+
+```{r}
+#| label: calibration-curve
+#| fig-width: 9
+#| fig-height: 4.8
+cal_curve <- function(y, p, set) {
+  fit <- suppressWarnings(loess(y ~ p, span = 0.8, degree = 2))
+  grid <- seq(quantile(p, 0.01), quantile(p, 0.99), length.out = 100)
+  pr <- suppressWarnings(predict(fit, newdata = data.frame(p = grid), se = TRUE))
+  data.frame(set = set, risk = grid, obs = pr$fit,
+             lo = pr$fit - 1.96 * pr$se.fit, hi = pr$fit + 1.96 * pr$se.fit) |>
+    mutate(across(c(obs, lo, hi), ~ pmin(pmax(.x, 0), 1)))
+}
+curves <- bind_rows(lapply(names(ev), function(s) cal_curve(ev[[s]]$death, ev[[s]]$risk, set_lab[[s]])))
+rugs   <- bind_rows(lapply(names(ev), function(s) data.frame(set = set_lab[[s]], risk = ev[[s]]$risk)))
+axmax  <- min(1, max(curves$risk, curves$hi, na.rm = TRUE) * 1.05)
+
+ggplot(curves, aes(risk, obs)) +
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed", colour = "grey40") +
+  geom_ribbon(aes(ymin = lo, ymax = hi), fill = "grey80", alpha = 0.8) +
+  geom_line(linewidth = 0.8, colour = "firebrick") +
+  geom_rug(data = rugs, aes(x = risk), inherit.aes = FALSE, sides = "b", alpha = 0.05) +
+  facet_wrap(~ set) +
+  coord_cartesian(xlim = c(0, axmax), ylim = c(0, axmax)) +
+  labs(x = "Predicted risk of in-hospital death", y = "Observed death rate (loess)",
+       title = "Figure 2. Flexible calibration curves with 95% confidence bands",
+       subtitle = "Dashed line = perfect calibration; ticks below the axis show where the predicted risks are") +
+  theme_minimal(base_size = 11)
+```
+
+```{r}
+#| label: calibration-bands
+bands <- bind_rows(lapply(names(ev), function(s) {
+  d <- ev[[s]]
+  d$band <- cut(d$risk, c(0, 0.05, 0.10, 0.20, 0.40, 1), include.lowest = TRUE,
+                labels = c("under 5%", "5% to 10%", "10% to 20%", "20% to 40%", "over 40%"))
+  d |> group_by(band) |>
+    summarise(Stays = n(), Deaths = sum(death),
+              `Mean predicted risk` = mean(risk), `Observed death rate` = mean(death), .groups = "drop") |>
+    mutate(Set = set_lab[[s]], .before = 1)
+}))
+knitr::kable(bands, digits = 3, caption = "Table 6. Predicted and observed risk by band of predicted risk (a table to read Figure 2 against; not a test).")
+```
+
+Calibration is good on average and slightly too timid at the extremes.
+The calibration intercepts are close to 0 for both sets, with intervals
+that include 0, so the average predicted risk matches the observed death
+rate. The calibration slopes are above 1 (1.15 on set-b, 1.17 on set-c),
+and their intervals exclude 1, meaning predictions are slightly
+compressed toward the middle: the model under-predicts risk for the
+sickest patients and over-predicts a little for the rest. Figure 2 shows
+exactly where.
+
+## 3.4 Clinical usefulness
+
+### Decision curve analysis
+
+```{r}
+#| label: dca
+#| fig-width: 9
+#| fig-height: 4.8
+sofa_fit <- glm(death ~ SOFA, family = binomial, data = oof[!is.na(oof$SOFA), ])
+net_benefit <- function(y, p, t) {
+  n <- length(y); treat <- p >= t
+  sum(treat & y == 1) / n - sum(treat & y == 0) / n * t / (1 - t)
+}
+thr <- seq(0.00, 0.95, by = 0.005)
+dca <- bind_rows(lapply(names(ev), function(s) {
+  d <- ev[[s]]; d <- d[!is.na(d$SOFA), ]
+  p_sofa <- as.numeric(predict(sofa_fit, newdata = data.frame(SOFA = d$SOFA), type = "response"))
+  prev <- mean(d$death)
+  bind_rows(
+    data.frame(t = thr, nb = sapply(thr, function(t) net_benefit(d$death, d$risk, t)), Strategy = "Final model"),
+    data.frame(t = thr, nb = sapply(thr, function(t) net_benefit(d$death, p_sofa, t)), Strategy = "SOFA (calibrated on set-a)"),
+    data.frame(t = thr, nb = prev - (1 - prev) * thr / (1 - thr), Strategy = "Treat all"),
+    data.frame(t = thr, nb = 0, Strategy = "Treat none")
+  ) |> mutate(set = set_lab[[s]])
+}))
+ymax <- max(dca$nb[dca$Strategy == "Final model"], na.rm = TRUE)
+
+ggplot(dca, aes(t, nb, colour = Strategy, linetype = Strategy)) +
+  geom_line(linewidth = 0.8) +
+  facet_wrap(~ set) +
+  coord_cartesian(ylim = c(-0.02, ymax * 1.15)) +
+  scale_colour_manual(values = c("Final model" = "firebrick", "SOFA (calibrated on set-a)" = "steelblue",
+                                 "Treat all" = "grey40", "Treat none" = "black")) +
+  scale_linetype_manual(values = c("Final model" = "solid", "SOFA (calibrated on set-a)" = "solid",
+                                   "Treat all" = "dashed", "Treat none" = "dotted")) +
+  labs(x = "Threshold risk at which a patient is flagged", y = "Net benefit (per patient)",
+       title = "Figure 3. Decision curves", colour = NULL, linetype = NULL) +
+  theme_minimal(base_size = 11) + theme(legend.position = "bottom")
+```
+
+The model's net benefit is above the other three in the range of 0.00 to
+0.83 for risk threshold.
+
+### One proposed use and threshold
+
+**Proposed use:** flag the highest-risk stays at 48 hours for a
+goals-of-care conversation. A missed high-risk patient means the
+conversation may come too late, and a false alarm costs clinician time
+and may worry a family needlessly. Neither action is harmful or
+irreversible, so a threshold that balances sensitivity and PPV is
+reasonable. The threshold is therefore chosen on set-a only, from the
+Checkpoint 2 out-of-fold predictions, as the one that maximizes the
+Challenge 2012 event 1 score, min(sensitivity, PPV). It is then applied
+unchanged to set-b and set-c.
+
+```{r}
+#| label: threshold
+metrics_at <- function(y, p, t) {
+  pos <- p >= t; tp <- sum(pos & y == 1); fp <- sum(pos & y == 0)
+  fn <- sum(!pos & y == 1); tn <- sum(!pos & y == 0)
+  se <- tp / (tp + fn); ppv <- if (tp + fp > 0) tp / (tp + fp) else NA_real_
+  c(threshold = t, flagged_per_100 = 100 * (tp + fp) / length(y),
+    deaths_caught_per_100 = 100 * tp / length(y), false_alarms_per_100 = 100 * fp / length(y),
+    sensitivity = se, specificity = tn / (tn + fp), ppv = ppv, npv = tn / (tn + fn),
+    event1 = min(se, ppv))
+}
+threshold_override <- NULL     # set e.g. 0.20 to use a different, clinically motivated threshold
+cand <- seq(0.02, 0.90, by = 0.005)
+e1_oof <- sapply(cand, function(t) metrics_at(oof$death, oof[[cv_col]], t)[["event1"]])
+threshold <- if (is.null(threshold_override)) cand[which.max(e1_oof)] else threshold_override
+
+use_tab <- bind_rows(lapply(names(ev), function(s) {
+  d <- ev[[s]]
+  k <- metrics_at(d$death, d$risk, threshold)
+  bs <- t(vapply(seq_len(1000), function(b) {
+    i <- sample.int(nrow(d), nrow(d), replace = TRUE)
+    metrics_at(d$death[i], d$risk[i], threshold)[c("sensitivity", "ppv", "event1")]
+  }, numeric(3)))
+  ci <- apply(bs, 2, ci95)
+  data.frame(Set = set_lab[[s]],
+             `Flagged per 100` = k[["flagged_per_100"]],
+             `Deaths caught per 100` = k[["deaths_caught_per_100"]],
+             `False alarms per 100` = k[["false_alarms_per_100"]],
+             `Sensitivity (95% CI)` = fmt_ci(k[["sensitivity"]], ci[1, "sensitivity"], ci[2, "sensitivity"], 2),
+             Specificity = k[["specificity"]],
+             `PPV (95% CI)` = fmt_ci(k[["ppv"]], ci[1, "ppv"], ci[2, "ppv"], 2),
+             NPV = k[["npv"]],
+             `Event 1 score (95% CI)` = fmt_ci(k[["event1"]], ci[1, "event1"], ci[2, "event1"], 2),
+             check.names = FALSE)
+}))
+knitr::kable(use_tab, digits = 2,
+  caption = sprintf("Table 7. Performance at the flagging threshold of predicted risk >= %.3f (chosen on set-a out-of-fold predictions).", threshold))
+```
+
+At a predicted risk of at least `r sprintf("%.3f", threshold)` the model
+flags about `r sprintf("%.0f", use_tab[["Flagged per 100"]][1])` of
+every 100 patients on set-b and
+`r sprintf("%.0f", use_tab[["Flagged per 100"]][2])` on set-c. Table 7
+gives sensitivity, PPV and the event 1 score min(sensitivity, PPV), the
+original Challenge's first scoring event.
+
+## 3.5 Subgroups
+
+```{r}
+#| label: subgroups
+fct_unknown <- function(f) {
+  lv <- levels(f); f <- as.character(f); miss <- is.na(f); f[miss] <- "Unknown"
+  factor(f, levels = c(lv, if (any(miss)) "Unknown"))
+}
+sb <- sets$b$mt |>
+  transmute(RecordID, Age, Gender, ICUType) |>
+  left_join(ev$b, by = "RecordID") |>
+  mutate(`Age group` = fct_unknown(cut(Age, c(-Inf, 49, 64, 79, Inf), labels = c("under 50", "50 to 64", "65 to 79", "80 and over"))),
+         Sex = fct_unknown(factor(Gender, levels = c(0, 1), labels = c("Female", "Male"))),
+         `ICU type` = fct_unknown(factor(ICUType, levels = levels(sets$b$mt$ICUType),
+                                         labels = c("Coronary care", "Cardiac surgery recovery", "Medical", "Surgical"))))
+
+sg_stats <- function(d, var) {
+  bind_rows(lapply(levels(d[[var]]), function(l) {
+    x <- d[d[[var]] == l, ]; n <- nrow(x); k <- sum(x$death)
+    auc <- NA_real_; ci <- c(NA_real_, NA_real_)
+    if (k >= 10 && n - k >= 10) {
+      auc <- auc_fast(x$death, x$risk)
+      ci  <- ci95(boot_stat(function(i) auc_fast(x$death[i], x$risk[i]), n, B = 500))
+    }
+    int <- NA_real_; int_ci <- c(NA_real_, NA_real_)
+    if (k >= 5 && n - k >= 5) {
+      x$lp <- qlogis(clip(x$risk))
+      s0 <- summary(glm(death ~ offset(lp), family = binomial, data = x))$coefficients
+      int <- s0[1, 1]; int_ci <- s0[1, 1] + c(-1.96, 1.96) * s0[1, 2]
+    }
+    data.frame(Variable = var, Subgroup = l, Stays = n, Deaths = k,
+               `Observed rate` = k / n, `Mean predicted risk` = mean(x$risk),
+               AUROC = auc, AUROC_lo = ci[1], AUROC_hi = ci[2],
+               Intercept = int, Int_lo = int_ci[1], Int_hi = int_ci[2], check.names = FALSE)
+  }))
+}
+sg <- bind_rows(sg_stats(sb, "Age group"), sg_stats(sb, "Sex"), sg_stats(sb, "ICU type"))
+sg_print <- sg |>
+  transmute(Variable, Subgroup, Stays, Deaths,
+            `Observed rate` = sprintf("%.3f", `Observed rate`),
+            `Mean predicted` = sprintf("%.3f", `Mean predicted risk`),
+            `AUROC (95% CI)` = ifelse(is.na(AUROC), "too few events", fmt_ci(AUROC, AUROC_lo, AUROC_hi, 2)),
+            `Calibration intercept (95% CI)` = ifelse(is.na(Intercept), "too few events", fmt_ci(Intercept, Int_lo, Int_hi, 2)))
+knitr::kable(sg_print, caption = "Table 8. Discrimination and calibration-in-the-large by subgroup on set-b (AUROC is shown only where each class has at least 10 stays).")
+```
+
+```{r}
+#| label: subgroup-plot
+#| fig-width: 9
+#| fig-height: 4.8
+sg_long <- bind_rows(
+  sg |> transmute(label = paste0(Variable, ": ", Subgroup, " (", Deaths, "/", Stays, ")"),
+                  Measure = "AUROC", est = AUROC, lo = AUROC_lo, hi = AUROC_hi),
+  sg |> transmute(label = paste0(Variable, ": ", Subgroup, " (", Deaths, "/", Stays, ")"),
+                  Measure = "Calibration intercept", est = Intercept, lo = Int_lo, hi = Int_hi)) |>
+  mutate(label = factor(label, levels = rev(unique(label))))
+refs <- data.frame(Measure = c("AUROC", "Calibration intercept"),
+                   ref = c(auc_b, 0))
+
+ggplot(sg_long, aes(est, label)) +
+  geom_vline(data = refs, aes(xintercept = ref), linetype = "dashed", colour = "grey40") +
+  geom_pointrange(aes(xmin = lo, xmax = hi), size = 0.3, na.rm = TRUE) +
+  facet_wrap(~ Measure, scales = "free_x") +
+  labs(x = NULL, y = NULL,
+       title = "Figure 4. Subgroup AUROC and calibration intercept on set-b",
+       subtitle = "Labels show deaths/stays; dashed line = overall set-b AUROC, or ideal intercept 0") +
+  theme_minimal(base_size = 10)
+```
+
+Sex makes no meaningful difference and age matters most: AUROC falls
+steadily from 0.91 under 50 to 0.79 at 80 and over, and calibration
+drifts with it, over-predicting in younger patients (observed 8.8% vs
+predicted 13.4% under 50) and under-predicting at 80 and over (22.3% vs
+18.4%), a consistent pattern in groups with 68 to 196 deaths each. The
+medical ICU has a lower AUROC (0.79), and cardiac surgery recovery is
+over-predicted (4.3% vs 7.4%), but that group has only 34 deaths, so its
+wide intervals make it less certain.
+
+## 3.6 Interpretation
+
+```{r}
+#| label: var-groups
+# Raw columns that belong to each clinical variable (all of its summaries).
+var_groups <- c(
+  setNames(as.list(intersect(static_vars, m$predictor_names)), intersect(static_vars, m$predictor_names)),
+  setNames(lapply(ts_params, function(v) intersect(paste0(v, "_", ts_stats), m$predictor_names)), ts_params)
+)
+var_groups <- var_groups[lengths(var_groups) > 0]
+```
+
+```{r}
+#| label: importance
+#| fig-width: 8
+#| fig-height: 6.5
+perm_importance <- function(fit, df, groups, n_rep = 5) {
+  base <- auc_fast(df$death, predict_risk(fit, df))
+  bind_rows(lapply(names(groups), function(g) {
+    cols <- groups[[g]]
+    drops <- vapply(seq_len(n_rep), function(r) {
+      d2 <- df
+      d2[cols] <- df[sample.int(nrow(df)), cols, drop = FALSE]   # one shuffle for the whole group
+      base - auc_fast(df$death, predict_risk(fit, d2))
+    }, numeric(1))
+    data.frame(variable = g, drop = mean(drops), sd = sd(drops))
+  })) |> arrange(desc(drop))
+}
+
+imp <- NULL
+if (final_name == "Random forest") {
+  imp <- perm_importance(final_fit, sets$b$mt, var_groups)
+  imp$rank <- seq_len(nrow(imp))
+  imp |> head(20) |> mutate(variable = factor(variable, levels = rev(variable))) |>
+    ggplot(aes(drop, variable)) +
+    geom_col(fill = "steelblue") +
+    geom_errorbar(aes(xmin = drop - sd, xmax = drop + sd), width = 0.3) +
+    labs(x = "Drop in set-b AUROC when the variable is shuffled (mean of 5 shuffles, bar = SD)", y = NULL,
+         title = "Figure 5. Permutation importance of the 20 most important variables") +
+    theme_minimal(base_size = 10)
+} else if (final_name == "LASSO") {
+  final_fit$coefs |> filter(coef != 0) |> arrange(desc(abs(coef))) |> head(25) |>
+    mutate(term = factor(term, levels = rev(term))) |>
+    ggplot(aes(coef, term, fill = coef > 0)) +
+    geom_col(show.legend = FALSE) +
+    scale_fill_manual(values = c(`TRUE` = "firebrick", `FALSE` = "steelblue")) +
+    labs(x = "Coefficient (log odds per 1 SD of predictor)", y = NULL,
+         title = "Figure 5. LASSO coefficients of the final model (25 largest)") +
+    theme_minimal(base_size = 10)
+} else {
+  knitr::kable(round(summary(final_fit$fit)$s.table[, c("edf", "p-value")], 3),
+               caption = "Figure 5 (table form). Smooth terms of the final GAM.")
+}
+```
+
+Figure 5 ranks the clinical variables by how much the set-b AUROC falls
+when all of a variable’s summaries (last, minimum, maximum, mean, slope
+and count) are shuffled together across stays.
+
+The model relies mostly on a few physiologic variables. Shuffling the
+Glasgow Coma Scale (GCS) lowers the set-b AUROC by about 0.096, roughly
+five times more than any other variable. Next come blood urea nitrogen
+(BUN, about 0.020) and urine output (about 0.011), followed by
+temperature, age and bilirubin at about 0.005 each. These make clinical
+sense. GCS measures level of consciousness and is a core component of
+both severity scores. BUN reflects kidney function and catabolic stress,
+urine output reflects kidney function and perfusion, and bilirubin
+reflects liver function, all signs of organ failure that predict death.
+Age is a long-established risk factor, but its importance is small
+(about 0.005), which fits the subgroup finding that the model under-uses
+age: it over-predicts risk in younger patients and under-predicts it in
+the oldest.
+
+```{r}
+#| label: pdp-vs-gam
+#| fig-width: 9
+#| fig-height: 6
+#| eval: !expr final_name == "Random forest"
+# Checkpoint 2 Model 2 curve: refit only on set-a, as in Checkpoint 2, for comparison.
+# (The final model is not refit; this GAM is just the reference curve.)
+mt_a <- build_modeling_table(
+  clean_long(read_set(file.path(data_dir, "set-a")))$long,
+  read_outcomes(file.path(data_dir, "Outcomes-a.txt")))
+gam_ref <- fit_gam(mt_a)
+
+pdp_vars <- c("Age", "GCS_min", "HR_mean", "Temp_mean", "NISysABP_min", "BUN_max")
+pdp_vars <- intersect(pdp_vars, names(sets$b$mt))
+G <- 25
+sub_b <- sets$b$mt[sample.int(nrow(sets$b$mt), 1000), ]
+
+pdp_curve <- function(fit, df, v, grid) {
+  base <- sub("_(n|last|min|max|mean|slope)$", "", v)
+  cols <- intersect(paste0(base, c("_last", "_min", "_max", "_mean")), names(df))
+  vapply(grid, function(g) {
+    d2 <- df
+    if (length(cols)) d2[cols] <- g else d2[[v]] <- g
+    if (paste0(base, "_slope") %in% names(d2)) d2[[paste0(base, "_slope")]] <- 0
+    mean(predict_risk(fit, d2))
+  }, numeric(1))
+}
+
+gam_partial <- function(v, grid) {
+  nd <- gam_ref$data[rep(1, length(grid)), ]
+  nd[[v]] <- grid
+  term <- v
+  if (v %in% gam_log) { nd[[paste0("log_", v)]] <- log1p(grid); term <- paste0("log_", v) }
+  tt <- predict(gam_ref$fit, newdata = nd, type = "terms")[, paste0("s(", term, ")")]
+  tt - mean(tt)
+}
+
+cmp <- bind_rows(lapply(pdp_vars, function(v) {
+  grid <- seq(quantile(mt_a[[v]], 0.02, na.rm = TRUE), quantile(mt_a[[v]], 0.98, na.rm = TRUE), length.out = G)
+  pd <- pdp_curve(final_fit, sub_b, v, grid)
+  bind_rows(
+    data.frame(variable = v, x = grid, y = qlogis(clip(pd)) - mean(qlogis(clip(pd))),
+               Curve = "Random forest partial dependence (set-b stays)"),
+    data.frame(variable = v, x = grid, y = gam_partial(v, grid),
+               Curve = "Checkpoint 2 GAM partial effect (fit on set-a)"))
+}))
+
+ggplot(cmp, aes(x, y, colour = Curve)) +
+  geom_line(linewidth = 0.9) +
+  facet_wrap(~ variable, scales = "free_x") +
+  scale_colour_manual(values = c("Random forest partial dependence (set-b stays)" = "firebrick",
+                                 "Checkpoint 2 GAM partial effect (fit on set-a)" = "steelblue")) +
+  labs(x = "Predictor value (2nd to 98th percentile of set-a)", y = "Centered log odds of death", colour = NULL,
+       title = "Figure 6. Random forest partial dependence versus the Checkpoint 2 GAM") +
+  theme_minimal(base_size = 10) + theme(legend.position = "bottom", legend.direction = "vertical")
+```
+
+Figure 6 plots the random forest’s partial dependence (the average
+predicted risk when one predictor is set to each value for every
+patient, shown as centered log odds so it is on the same scale as the
+GAM) against the matching Checkpoint 2 GAM smooth.
+
+The important predictors in this model are markers of how sick a patient
+is, not causes of death or targets for intervention. Permutation
+importance and partial dependence show only what the forest relies on to
+predict. Several top predictors reflect care. The Glasgow Coma Scale
+(GCS), the strongest, can be low because a patient is sedated or
+intubated, so raising a recorded GCS would not lower risk, and urine
+output depends on catheter use and diuretics. The model also includes
+how often each test was measured, which reflects monitoring intensity,
+since clinicians order more labs for patients they are already worried
+about, so measuring more would not change risk. Because the data are
+observational, the model is suitable for flagging high-risk patients but
+not for deciding what to change.
+
+## 3.7 Most confident mistakes
+
+For each of the five survivors with the highest predicted risk and the
+five patients who died with the lowest predicted risk on set-b, the
+table lists what drives the prediction. The drivers come from an
+**occlusion** check: each clinical variable is replaced in turn by "not
+measured" (its count set to 0 and its values set to missing, which the
+saved preprocessing fills with the set-a medians), and the change in
+predicted risk is reported. A positive number means the variable raised
+this patient's predicted risk. It is a simple local explanation, not an
+exact decomposition (the effects do not have to add up to the
+prediction).
+
+```{r}
+#| label: mistakes
+occlude <- function(df, group) {
+  for (cl in var_groups[[group]]) {
+    if (grepl("_n$", cl)) df[[cl]] <- 0
+    else if (is.factor(df[[cl]])) {
+      lvl <- levels(df[[cl]])[which.max(table(df[[cl]]))]
+      df[[cl]] <- factor(rep(lvl, nrow(df)), levels = levels(df[[cl]]))
+    } else df[[cl]] <- NA_real_
+  }
+  df
+}
+fmt_val <- function(row, g) {
+  if (g %in% static_vars) {
+    v <- row[[g]]; return(if (is.na(v)) "missing" else if (is.factor(v)) as.character(v) else format(round(v, 1)))
+  }
+  v <- row[[paste0(g, "_last")]]
+  if (is.null(v) || is.na(v)) "not measured" else paste0("last ", format(round(v, 2)))
+}
+drivers <- function(fit, row, p0, k = 4) {
+  rows <- lapply(names(var_groups), function(g) occlude(row, g))
+  p1 <- predict_risk(fit, bind_rows(rows))
+  delta <- p0 - p1
+  o <- order(abs(delta), decreasing = TRUE)[seq_len(k)]
+  paste(sprintf("%s (%s): %+.3f", names(var_groups)[o],
+                vapply(names(var_groups)[o], function(g) fmt_val(row, g), ""), delta[o]), collapse = "; ")
+}
+
+# Implausible (out-of-range) values recoded to NA during cleaning, per stay, from the raw set-b table
+impl_counts <- {
+  r <- merge(sets$b$raw[Parameter != "RecordID" & Value != -1], plausible_ranges, by = "Parameter")
+  r[Value < lo | Value > hi, .(n_implausible = .N), by = RecordID]
+}
+n_meas <- sets$b$mt |> transmute(RecordID, vars_measured = rowSums(across(all_of(paste0(ts_params, "_n"))) > 0))
+
+dsorted <- ev$b[order(-ev$b$risk), ]
+false_alarms <- head(dsorted[dsorted$death == 0, ], 5)
+missed       <- head(ev$b[order(ev$b$risk), ][ev$b[order(ev$b$risk), ]$death == 1, ], 5)
+cases <- bind_rows(mutate(false_alarms, Case = "Survivor, highest risk"),
+                   mutate(missed, Case = "Death, lowest risk"))
+
+mt_b <- sets$b$mt
+case_tab <- bind_rows(lapply(seq_len(nrow(cases)), function(i) {
+  row <- mt_b[mt_b$RecordID == cases$RecordID[i], , drop = FALSE]
+  data.frame(Case = cases$Case[i], RecordID = cases$RecordID[i],
+             `Predicted risk` = round(cases$risk[i], 3),
+             `Variables measured (of 36)` = n_meas$vars_measured[n_meas$RecordID == cases$RecordID[i]],
+             `Implausible values removed` = {x <- impl_counts$n_implausible[impl_counts$RecordID == cases$RecordID[i]]; if (length(x)) x else 0L},
+             `Top drivers (change in predicted risk if not measured)` = drivers(final_fit, row, cases$risk[i]),
+             check.names = FALSE)
+}))
+knitr::kable(case_tab, caption = "Table 9. The five most confident false alarms and the five most confident missed deaths on set-b.")
+```
+
+Most false alarms were well measured and looked critically ill, so the
+errors reflect information the data do not contain, such as recovery
+after treatment, or low GCS from sedation. Among the missed deaths, one
+was a data problem (only 10 variables measured for 144571) and three had
+normal values on every measured variable, so they are most likely
+information not in the data. One possible model error is the high
+troponin T (144844) that barely raised the prediction.
+
+## 3.8 Written conclusions
+
+```{r}
+#| label: leakage-checks
+long_b <- sets$b$raw[Parameter != "RecordID"]
+tm_b   <- as.numeric(sub(":.*", "", long_b$Time)) * 60 + as.numeric(sub(".*:", "", long_b$Time))
+leak <- data.frame(
+  Check = c(
+    "No outcome descriptor (Length_of_stay, Survival, SAPS-I, SOFA) among the predictors",
+    "Predictors are built only from measurements in hours 0 to 48 (share of set-b measurements after 48 h that were ignored)",
+    "Set-b and set-c predictors have the same names and order as set-a",
+    "No stay in set-b or set-c also appears in the set-a table",
+    "Final model and preprocessing loaded from set-a; nothing refit or re-estimated on set-b or set-c"),
+  Result = c(
+    if (!any(c("Length_of_stay", "Survival", "SAPS_I", "SOFA", "SAPS-I") %in% m$predictor_names)) "Passed" else "FAILED",
+    sprintf("%.2f%% of measurements fall after 48 h and are excluded", 100 * mean(tm_b >= 48 * 60)),
+    "Passed (the code stops otherwise)",
+    if (length(intersect(oof$RecordID, c(ev$b$RecordID, ev$c$RecordID))) == 0) "Passed" else "FAILED",
+    "By design (the final model is only applied with predict_risk(); the one GAM refit above uses set-a only)"))
+knitr::kable(leak, caption = "Table 10. Leakage checks.")
+```
+
+I would recommend the model only as a decision-support flag for
+goals-of-care conversations at 48 hours, not as an automatic trigger,
+and only after further checks. It discriminates much better than SAPS-I
+or SOFA, is reasonably calibrated on average, and set-c agrees with
+set-b. The decision curve shows the model has higher net benefit than
+treat-all, treat-none and SOFA for thresholds between 0.00 to 0.83.
+
+However, sets a, b and c come from the same Challenge source, so this is
+not independent external validation, and performance elsewhere may be
+lower. The model uses only the first 48 hours, so it cannot be used for
+earlier decisions and applies only to patients who stay at least that
+long. The data lack diagnosis, treatments, comorbidities and code
+status, and Table 9 shows some errors come from exactly that.
+Missingness carries information that may differ in another hospital, the
+plausible-range cleaning rules were my judgement calls, and the data are
+from an earlier period, so care practices may have changed. The model is
+also miscalibrated for some subgroups (over-predicting in younger
+patients and cardiac surgery recovery, under-predicting in those 80 and
+over), and one threshold chosen on a single criterion is a
+simplification.
+
+Leakage could have entered through the outcome-related fields in the
+files (Length_of_stay, Survival, SAPS-I and SOFA), through measurements
+after hour 48, through imputation or scaling fitted on the evaluation
+data, through tuning on set-b or set-c, or through the same patient
+appearing in two sets. The design prevents these: SAPS-I and SOFA are
+used only as benchmarks and never as predictors, only the first 48 hours
+are used, preprocessing and the model were fitted on set-a and only
+applied to set-b and set-c, and the leakage checks in Table 10 confirm
+the predictor names and order match and no RecordID appears in more than
+one set. The flagging threshold was chosen on set-a out-of-fold
+predictions, and no choice about the model was made using set-b or
+set-c. Set-b was used to read the model (permutation importance and case
+review) but not to change it, and set-c was used only for evaluation.
+
+Finally, no predictor should be read as a cause. The important ones,
+such as GCS, urine output and the measurement counts, mark illness
+severity and the intensity of care, for example sedation lowering GCS,
+so changing them would not change the risk of death. The model is suited
+to identifying high-risk patients, not to choosing treatments.
+
+```{r}
+#| label: save-outputs
+data.table::fwrite(
+  bind_rows(lapply(names(ev), function(s) cbind(set = set_lab[[s]], ev[[s]]))),
+  file.path(out_dir, "cp3_predictions.csv"))
+t_total <- as.numeric(difftime(Sys.time(), t_start, units = "mins"))
+```
+
+## Run time
+
+Running this report took about `r sprintf("%.1f", t_total)` minutes on
+this machine (reading and cleaning set-b and set-c, bootstrap intervals,
+permutation importance and the comparison GAM). Predictions for both
+sets are saved to `output/cp3_predictions.csv`.
